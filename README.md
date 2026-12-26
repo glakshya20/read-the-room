@@ -1,5 +1,7 @@
 # Read the Room
-A multiplayer guessing game for the workplace. Phase 0: skeleton and live connection.
+A multiplayer guessing game for the workplace. Phase 1: create a room, join by code or QR, play scored rounds.
+
+Live: https://read-the-room-csby.onrender.com (the first load may take about a minute).
 
 ## Run locally
 Create and activate the backend environment from the repository root.
