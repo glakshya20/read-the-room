@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { QRCodeSVG } from "qrcode.react";
 import { io } from "socket.io-client";
 import "./index.css";
+import { Bracket, type Tour } from "./Bracket";
 
 type Player = {
   id: string;
@@ -40,7 +41,8 @@ const invite = new URLSearchParams(location.search).get("room") ?? "";
 
 function App() {
   const [online, setOnline] = useState(false);
-  const [room, setRoom] = useState<Room | null>(null);
+  const [table, setRoom] = useState<Room | null>(null);
+  const [tour, setTour] = useState<Tour | null>(null);
   const [error, setError] = useState("");
   const [name, setName] = useState("");
   const [code, setCode] = useState(invite.toUpperCase());
@@ -59,6 +61,7 @@ function App() {
         if (reply.error) {
           sessionStorage.removeItem(SEAT);
           setRoom(null);
+          setTour(null);
           setError(reply.error);
         } else {
           setMyId(seat.playerId);
@@ -71,6 +74,7 @@ function App() {
       setRoom(next);
       setLeft(next.secondsLeft);
     });
+    socket.on("tournament", setTour);
     socket.connect();
     const timer = setInterval(() => setLeft((s) => Math.max(0, s - 1)), 1000);
     return () => {
@@ -83,9 +87,14 @@ function App() {
   useEffect(() => {
     setChoice(null);
     setGuess(50);
-  }, [room?.round]);
+  }, [table?.code, table?.round]);
 
-  type Reply = { error?: string; token?: string; playerId?: string };
+  type Reply = {
+    error?: string;
+    code?: string;
+    token?: string;
+    playerId?: string;
+  };
   function send(event: string, data: object = {}) {
     setError("");
     socket
@@ -96,21 +105,24 @@ function App() {
         else if (event === "leave") {
           sessionStorage.removeItem(SEAT);
           setRoom(null);
-        } else if (reply?.token && reply.playerId) {
+          setTour(null);
+        } else if (reply?.token && reply.playerId !== undefined) {
           setMyId(reply.playerId);
-          setRoom((r) => {
-            const seat = {
-              code: r?.code ?? code,
-              token: reply.token,
-              playerId: reply.playerId,
-            };
-            sessionStorage.setItem(SEAT, JSON.stringify(seat));
-            return r;
-          });
+          const seat = {
+            code: reply.code,
+            token: reply.token,
+            playerId: reply.playerId,
+          };
+          sessionStorage.setItem(SEAT, JSON.stringify(seat));
         }
       });
   }
 
+  // In a tournament, show a table only while you are sitting at a current one.
+  const atTable = tour?.tables.some(
+    (t) => t.code === table?.code && t.players.some((p) => p.id === myId),
+  );
+  const room = !tour || atTable ? table : null;
   const me = room?.players.find((p) => p.id === myId);
   const isHost = room?.hostId === myId;
   const q = room?.question;
@@ -127,7 +139,7 @@ function App() {
         </p>
       )}
 
-      {!room && (
+      {!room && !tour && (
         <>
           <p>Guess what your colleagues think.</p>
           <input
@@ -160,7 +172,23 @@ function App() {
           >
             Create a new room
           </button>
+          <button
+            className="underline"
+            disabled={!online}
+            onClick={() => send("host")}
+          >
+            Host an office tournament
+          </button>
         </>
+      )}
+
+      {tour && !room && (
+        <Bracket
+          tour={tour}
+          myId={myId}
+          onStart={() => send("start")}
+          onLeave={() => send("leave")}
+        />
       )}
 
       {room?.state === "lobby" && (
@@ -263,19 +291,21 @@ function App() {
                 </li>
               ))}
           </ul>
-          {isHost && (room.state === "lobby" || room.state === "finished") && (
-            <button
-              className="btn"
-              disabled={room.players.filter((p) => p.online).length < 3}
-              onClick={() => send("start")}
-            >
-              {room.players.filter((p) => p.online).length < 3
-                ? "Waiting for 3 players"
-                : room.state === "lobby"
-                  ? "Start match"
-                  : "Play again"}
-            </button>
-          )}
+          {!tour &&
+            isHost &&
+            (room.state === "lobby" || room.state === "finished") && (
+              <button
+                className="btn"
+                disabled={room.players.filter((p) => p.online).length < 3}
+                onClick={() => send("start")}
+              >
+                {room.players.filter((p) => p.online).length < 3
+                  ? "Waiting for 3 players"
+                  : room.state === "lobby"
+                    ? "Start match"
+                    : "Play again"}
+              </button>
+            )}
           <button className="underline" onClick={() => send("leave")}>
             Leave room
           </button>

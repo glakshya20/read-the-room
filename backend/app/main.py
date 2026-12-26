@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
 from app.game import GameError, Room, new_code
+from app.tournament import Tournament
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("room")
@@ -27,10 +28,42 @@ rooms: dict[str, Room] = {}
 seats: dict[str, tuple[str, str]] = {}  # socket id -> (room code, player id)
 empty_since: dict[str, float] = {}
 EMPTY_ROOM_SECONDS = 300
+tournaments: dict[str, Tournament] = {}
+watchers: dict[str, tuple[str, str]] = {}  # socket id -> (tournament code, id or "" for host)
 
 
-async def publish(room: Room) -> None:
-    await sio.emit("room", room.view(), room=room.code)
+async def publish(room: Room | Tournament) -> None:
+    if isinstance(room, Tournament):
+        await sio.emit("tournament", room.view(), room=f"t:{room.code}")
+    else:
+        await sio.emit("room", room.view(), room=room.code)
+
+
+def taken() -> set:
+    return rooms.keys() | tournaments.keys()
+
+
+async def watch(sid: str, t: Tournament, pid: str) -> dict:
+    for old, seat in list(watchers.items()):
+        if seat == (t.code, pid):
+            del watchers[old]
+            await sio.leave_room(old, f"t:{t.code}")
+    watchers[sid] = (t.code, pid)
+    await sio.enter_room(sid, f"t:{t.code}")
+    token = t.entrants[pid].token if pid else t.token
+    return {"code": t.code, "playerId": pid, "token": token}
+
+
+async def seat_tables(t: Tournament) -> None:
+    """Move every connected entrant to their current table."""
+    rooms.update(t.tables)
+    for sid, (code, pid) in list(watchers.items()):
+        if code == t.code and (table := t.table_of(pid)):
+            if sid in seats:
+                await sio.leave_room(sid, seats[sid][0])
+            await sit(sid, table, pid)
+    for table in t.tables.values():
+        await publish(table)
 
 
 def seated(sid: str) -> tuple[Room, str]:
@@ -56,7 +89,7 @@ async def sit(sid: str, room: Room, pid: str) -> dict:
             await sio.leave_room(old, room.code)
     seats[sid] = (room.code, pid)
     await sio.enter_room(sid, room.code)
-    return {"playerId": pid, "token": room.players[pid].token}
+    return {"code": room.code, "playerId": pid, "token": room.players[pid].token}
 
 
 def action(handler):
@@ -67,7 +100,8 @@ def action(handler):
             room, extra = await handler(sid, data if isinstance(data, dict) else {})
         except GameError as err:
             return {"error": str(err)}
-        room.tick(time.monotonic())
+        if isinstance(room, Room):
+            room.tick(time.monotonic())
         await publish(room)
         return {"ok": True, **extra}
 
@@ -79,7 +113,7 @@ def action(handler):
 async def create(sid, data):
     if sid in seats:
         raise GameError("You are already in a room.")
-    room = Room(code=new_code(rooms))
+    room = Room(code=new_code(taken()))
     pid = room.join(data.get("name"))
     rooms[room.code] = room
     log.info("room created code=%s", room.code)
@@ -87,22 +121,49 @@ async def create(sid, data):
 
 
 @action
-async def join(sid, data):
-    if sid in seats:
+async def host(sid, data):
+    if sid in seats or sid in watchers:
         raise GameError("You are already in a room.")
+    t = Tournament(code=new_code(taken()))
+    tournaments[t.code] = t
+    return t, await watch(sid, t, "")
+
+
+@action
+async def join(sid, data):
+    if sid in seats or sid in watchers:
+        raise GameError("You are already in a room.")
+    if t := tournaments.get(str(data.get("code", "")).strip().upper()):
+        return t, await watch(sid, t, t.join(data.get("name")))
     room = find(data.get("code", ""))
+    if room.managed:
+        raise GameError("Join with the tournament code.")
     return room, await sit(sid, room, room.join(data.get("name")))
 
 
 @action
 async def resume(sid, data):
+    if t := tournaments.get(str(data.get("code", "")).upper()):
+        reply = await watch(sid, t, t.resume(data.get("token")))
+        await seat_tables(t)
+        return t, reply
     room = find(data.get("code", ""))
     return room, await sit(sid, room, room.resume(data.get("token")))
 
 
 @action
 async def start(sid, data):
+    if sid in watchers:
+        code, pid = watchers[sid]
+        if pid:
+            raise GameError("Only the host can start the tournament.")
+        t = tournaments[code]
+        t.start(time.monotonic(), taken())
+        await seat_tables(t)
+        return t, {}
     room, pid = seated(sid)
+    if room.managed:
+        raise GameError("The tournament runs this table.")
     room.start(pid, time.monotonic())
     return room, {}
 
@@ -116,6 +177,14 @@ async def answer(sid, data):
 
 @action
 async def leave(sid, data):
+    if sid in watchers:
+        code, pid = watchers.pop(sid)
+        t = tournaments[code]
+        t.leave(pid)
+        if sid in seats:
+            await sio.leave_room(sid, seats.pop(sid)[0])
+        await sio.leave_room(sid, f"t:{code}")
+        return t, {}
     room, pid = seated(sid)
     room.leave(pid)
     del seats[sid]
@@ -125,6 +194,9 @@ async def leave(sid, data):
 
 @sio.event
 async def disconnect(sid, *args):
+    tcode, tpid = watchers.pop(sid, ("", ""))
+    if tcode in tournaments:
+        tournaments[tcode].set_online(tpid, time.monotonic())
     code, pid = seats.pop(sid, ("", ""))
     room = rooms.get(code)
     if room and pid in room.players:
@@ -140,12 +212,35 @@ async def clock() -> None:
             try:
                 if room.tick(now):
                     await publish(room)
+                    if room.managed:
+                        for t in tournaments.values():
+                            if code in t.tables:
+                                await publish(t)
+                if room.managed:
+                    continue  # removed with its tournament
                 if any(p.left_at is None for p in room.players.values()):
                     empty_since.pop(code, None)
                 elif now - empty_since.setdefault(code, now) >= EMPTY_ROOM_SECONDS:
                     del rooms[code], empty_since[code]
             except Exception:
                 log.exception("tick failed code=%s", code)
+        for code, t in list(tournaments.items()):
+            try:
+                old = set(t.tables)
+                if t.tick(now, taken()):
+                    if set(t.tables) != old:
+                        for table in old:
+                            rooms.pop(table, None)
+                        await seat_tables(t)
+                    await publish(t)
+                if any(c == code for c, _ in watchers.values()):
+                    empty_since.pop(code, None)
+                elif now - empty_since.setdefault(code, now) >= EMPTY_ROOM_SECONDS:
+                    for table in t.tables:
+                        rooms.pop(table, None)
+                    del tournaments[code], empty_since[code]
+            except Exception:
+                log.exception("tournament tick failed code=%s", code)
 
 
 async def startup() -> None:

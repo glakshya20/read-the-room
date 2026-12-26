@@ -31,6 +31,7 @@ class Player:
     token: str = field(default_factory=lambda: secrets.token_urlsafe(16))  # private
     score: int = 0
     left_at: float | None = None  # None while connected
+    think: float = 0  # total answer time, used to break ties
 
 
 @dataclass
@@ -41,6 +42,7 @@ class Room:
     state: str = "lobby"  # lobby -> (question -> reveal) x ROUNDS -> finished
     round: int = 0
     deadline: float = 0
+    managed: bool = False  # True for tournament tables, which the server starts
     answers: dict[str, tuple[int, int]] = field(default_factory=dict)  # id -> (choice, guess)
     result: dict | None = None
     deck: list = field(default_factory=lambda: random.sample(QUESTIONS, len(QUESTIONS)))
@@ -72,8 +74,11 @@ class Room:
             raise GameError("A match is already running.")
         if sum(p.left_at is None for p in self.players.values()) < MIN_PLAYERS:
             raise GameError(f"You need at least {MIN_PLAYERS} players.")
+        self.begin(now)
+
+    def begin(self, now: float) -> None:
         for player in self.players.values():
-            player.score = 0
+            player.score, player.think = 0, 0
         self.deck = random.sample(QUESTIONS, len(QUESTIONS))
         self.round = 0
         self._ask(now)
@@ -90,12 +95,17 @@ class Room:
             raise GameError("Pick one of the two options.")
         if type(guess) is not int or not 0 <= guess <= 100:
             raise GameError("Guess a number from 0 to 100.")
-        self.answers.setdefault(pid, (choice, guess))  # repeat taps change nothing
+        if pid not in self.answers:  # repeat taps change nothing
+            self.answers[pid] = (choice, guess)
+            self.players[pid].think += now - (self.deadline - QUESTION_SECONDS)
 
     def _reveal(self, now: float) -> None:
         picked_a = sum(choice == 0 for choice, _ in self.answers.values())
         percent = round(100 * picked_a / len(self.answers)) if self.answers else None
         rows = []
+        for pid, player in self.players.items():
+            if pid not in self.answers:
+                player.think += QUESTION_SECONDS
         for pid, (_, guess) in self.answers.items():
             points = 100 - abs(guess - percent)
             self.players[pid].score += points
