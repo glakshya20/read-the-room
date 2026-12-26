@@ -4,20 +4,38 @@ import { QRCodeSVG } from "qrcode.react";
 import { io } from "socket.io-client";
 import "./index.css";
 
-type Player = { id: string; name: string; score: number; answered: boolean };
+type Player = {
+  id: string;
+  name: string;
+  score: number;
+  answered: boolean;
+  online: boolean;
+};
 type Room = {
   code: string;
   hostId: string;
-  state: "lobby" | "question" | "reveal";
+  state: "lobby" | "question" | "reveal" | "finished";
+  round: number;
+  rounds: number;
+  secondsLeft: number;
   question: { title: string; a: string; b: string } | null;
   result: {
-    percentA: number;
+    percentA: number | null;
     rows: { id: string; guess: number; points: number }[];
   } | null;
   players: Player[];
 };
 
 const socket = io({ autoConnect: false });
+const SEAT = "seat"; // sessionStorage: survives a refresh, separate in every tab
+type Seat = { code: string; token: string; playerId: string };
+function savedSeat(): Seat | null {
+  try {
+    return JSON.parse(sessionStorage.getItem(SEAT) ?? "null");
+  } catch {
+    return null;
+  }
+}
 const invite = new URLSearchParams(location.search).get("room") ?? "";
 
 function App() {
@@ -29,39 +47,72 @@ function App() {
   const [choice, setChoice] = useState<number | null>(null);
   const [guess, setGuess] = useState(50);
 
+  const [myId, setMyId] = useState("");
+  const [left, setLeft] = useState(0);
+
   useEffect(() => {
-    socket.on("connect", () => setOnline(true));
-    socket.on("disconnect", () => {
-      setOnline(false);
-      setRoom(null);
-      setError("Connection lost. Join the room again.");
+    socket.on("connect", () => {
+      setOnline(true);
+      const seat = savedSeat();
+      if (!seat) return;
+      socket.emit("resume", seat, (reply: { error?: string }) => {
+        if (reply.error) {
+          sessionStorage.removeItem(SEAT);
+          setRoom(null);
+          setError(reply.error);
+        } else {
+          setMyId(seat.playerId);
+          setError("");
+        }
+      });
     });
+    socket.on("disconnect", () => setOnline(false));
     socket.on("room", (next: Room) => {
-      if (next.state !== "question") {
-        setChoice(null);
-        setGuess(50);
-      }
       setRoom(next);
+      setLeft(next.secondsLeft);
     });
     socket.connect();
+    const timer = setInterval(() => setLeft((s) => Math.max(0, s - 1)), 1000);
     return () => {
+      clearInterval(timer);
       socket.off();
       socket.disconnect();
     };
   }, []);
 
+  useEffect(() => {
+    setChoice(null);
+    setGuess(50);
+  }, [room?.round]);
+
+  type Reply = { error?: string; token?: string; playerId?: string };
   function send(event: string, data: object = {}) {
     setError("");
     socket
       .timeout(5000)
-      .emit(event, data, (err: Error | null, reply?: { error?: string }) => {
+      .emit(event, data, (err: Error | null, reply?: Reply) => {
         if (err) setError("The server did not respond. Try again.");
         else if (reply?.error) setError(reply.error);
+        else if (event === "leave") {
+          sessionStorage.removeItem(SEAT);
+          setRoom(null);
+        } else if (reply?.token && reply.playerId) {
+          setMyId(reply.playerId);
+          setRoom((r) => {
+            const seat = {
+              code: r?.code ?? code,
+              token: reply.token,
+              playerId: reply.playerId,
+            };
+            sessionStorage.setItem(SEAT, JSON.stringify(seat));
+            return r;
+          });
+        }
       });
   }
 
-  const me = room?.players.find((p) => p.id === socket.id);
-  const isHost = room?.hostId === socket.id;
+  const me = room?.players.find((p) => p.id === myId);
+  const isHost = room?.hostId === myId;
   const q = room?.question;
 
   return (
@@ -170,12 +221,16 @@ function App() {
 
       {room?.state === "reveal" && room.result && q && (
         <section className="flex flex-col gap-2">
-          <h2 className="text-6xl font-extrabold">{room.result.percentA}%</h2>
-          <p>picked “{q.a}”</p>
+          <h2 className="text-6xl font-extrabold">
+            {room.result.percentA === null
+              ? "No answers"
+              : `${room.result.percentA}%`}
+          </h2>
+          {room.result.percentA !== null && <p>picked “{q.a}”</p>}
           <div className="h-5 overflow-hidden rounded-full bg-white/25">
             <div
               className="h-full bg-[#ffc933]"
-              style={{ width: `${room.result.percentA}%` }}
+              style={{ width: `${room.result.percentA ?? 0}%` }}
             />
           </div>
           {room.result.rows.map((row) => (
@@ -187,6 +242,10 @@ function App() {
         </section>
       )}
 
+      {room?.state === "finished" && (
+        <h2 className="text-3xl font-extrabold">Final scores</h2>
+      )}
+
       {room && (
         <>
           <ul className="divide-y divide-white/20">
@@ -196,27 +255,30 @@ function App() {
                 <li key={p.id} className="flex justify-between py-2">
                   <span>
                     {p.name}
-                    {p.id === socket.id && " (you)"}
+                    {p.id === myId && " (you)"}
                     {room.state === "question" && p.answered && " ✓"}
+                    {!p.online && " (away)"}
                   </span>
                   <span>{p.score}</span>
                 </li>
               ))}
           </ul>
-          {isHost && room.state !== "question" && (
+          {isHost && (room.state === "lobby" || room.state === "finished") && (
             <button
               className="btn"
-              disabled={room.players.length < 2}
+              disabled={room.players.filter((p) => p.online).length < 3}
               onClick={() => send("start")}
             >
-              {room.players.length < 2 ? "Waiting for players" : "Start round"}
+              {room.players.filter((p) => p.online).length < 3
+                ? "Waiting for 3 players"
+                : room.state === "lobby"
+                  ? "Start match"
+                  : "Play again"}
             </button>
           )}
-          {isHost && room.state === "question" && (
-            <button className="underline" onClick={() => send("reveal")}>
-              Reveal now
-            </button>
-          )}
+          <button className="underline" onClick={() => send("leave")}>
+            Leave room
+          </button>
         </>
       )}
     </main>

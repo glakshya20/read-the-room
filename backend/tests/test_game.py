@@ -1,55 +1,72 @@
 import pytest
 
-from app.game import GameError, Room
+from app.game import ROUNDS, GameError, Room
 
 
-def make_room(n: int = 3) -> Room:
-    room = Room(code="ABCD", host_id="p0")
-    for i in range(n):
-        room.join(f"p{i}", f"Player {i}")
-    room.start("p0")
-    return room
+def make_room(n: int = 3) -> tuple[Room, list[str]]:
+    room = Room(code="ABCD")
+    ids = [room.join(f"Player {i}") for i in range(n)]
+    room.start(ids[0], now=0)
+    return room, ids
 
 
-def test_scores_by_closeness_and_reveals_when_all_answer():
-    room = make_room()
-    room.answer("p0", 0, 67)
-    room.answer("p1", 0, 50)
-    assert room.state == "question"
-    room.answer("p2", 1, 0)
+def test_scores_by_closeness():
+    room, (a, b, c) = make_room()
+    room.answer(a, 0, 67, now=1)
+    room.answer(b, 0, 50, now=1)
+    room.answer(c, 1, 0, now=1)
+    room.tick(now=1)
     assert room.result["percentA"] == 67
     assert [p.score for p in room.players.values()] == [100, 83, 33]
 
 
-def test_second_answer_is_ignored_and_choices_stay_hidden():
-    room = make_room()
-    room.answer("p0", 0, 10)
-    room.answer("p0", 1, 90)
-    assert room.answers["p0"] == (0, 10)
-    assert room.view()["result"] is None
-    assert "choice" not in str(room.view())
+def test_choices_and_tokens_stay_private_and_first_answer_wins():
+    room, (a, *_) = make_room()
+    room.answer(a, 0, 10, now=1)
+    room.answer(a, 1, 90, now=2)
+    view = str(room.view(now=2))
+    assert room.answers[a] == (0, 10)
+    assert "choice" not in view and room.players[a].token not in view
 
 
 @pytest.mark.parametrize("choice,guess", [(2, 50), (0, 101), (0, "50"), (True, 50)])
 def test_rejects_bad_input(choice, guess):
+    room, (a, *_) = make_room()
     with pytest.raises(GameError):
-        make_room().answer("p0", choice, guess)
+        room.answer(a, choice, guess, now=1)
 
 
-def test_leaver_does_not_block_round_and_host_passes_on():
-    room = make_room()
-    room.answer("p1", 0, 100)
-    room.answer("p2", 0, 100)
-    room.leave("p0")
-    assert room.state == "reveal"
-    assert room.host_id == "p1"
+def test_timer_runs_a_full_match_with_no_answers():
+    room, _ = make_room()
+    now = 0
+    while room.state != "finished":
+        now += 1
+        room.tick(now)
+    assert room.round == ROUNDS
 
 
-def test_only_host_starts_and_names_are_unique():
-    room = Room(code="ABCD", host_id="p0")
-    room.join("p0", "Asha")
+def test_refresh_does_not_end_round_or_lose_seat():
+    room, (a, b, c) = make_room()
+    room.answer(a, 0, 50, now=1)
+    room.answer(b, 0, 50, now=1)
+    room.players[c].left_at = 2
+    room.tick(now=3)
+    assert room.state == "question"
+    assert room.resume(room.players[c].token) == c
+
+
+def test_absent_host_is_replaced_and_not_waited_for():
+    room, (a, b, c) = make_room()
+    room.players[a].left_at = 0
+    room.answer(b, 0, 50, now=1)
+    room.answer(c, 0, 50, now=1)
+    room.tick(now=11)
+    assert room.state == "reveal" and room.host_id == b
+
+
+def test_late_answer_and_non_host_start_are_rejected():
+    room, (a, b, _) = make_room()
     with pytest.raises(GameError):
-        room.join("p1", "asha")
-    room.join("p1", "Ravi")
+        room.answer(a, 0, 50, now=31)
     with pytest.raises(GameError):
-        room.start("p1")
+        room.start(b, now=1)

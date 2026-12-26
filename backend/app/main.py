@@ -1,5 +1,6 @@
 import logging
 import os
+import time
 from pathlib import Path
 
 import socketio
@@ -23,26 +24,39 @@ def health() -> dict[str, str]:
 
 # Live rooms are held in memory for now, so a restart clears them.
 rooms: dict[str, Room] = {}
-seats: dict[str, str] = {}  # socket id -> room code
+seats: dict[str, tuple[str, str]] = {}  # socket id -> (room code, player id)
+empty_since: dict[str, float] = {}
+EMPTY_ROOM_SECONDS = 300
 
 
 async def publish(room: Room) -> None:
     await sio.emit("room", room.view(), room=room.code)
 
 
-def seated(sid: str) -> Room:
-    room = rooms.get(seats.get(sid, ""))
-    if room is None:
+def seated(sid: str) -> tuple[Room, str]:
+    code, pid = seats.get(sid, ("", ""))
+    room = rooms.get(code)
+    if room is None or pid not in room.players:
         raise GameError("Join a room first.")
+    return room, pid
+
+
+def find(code: object) -> Room:
+    room = rooms.get(str(code).strip().upper())
+    if room is None:
+        raise GameError("No room with that code.")
     return room
 
 
-async def enter(sid: str, room: Room, name: object) -> None:
-    if sid in seats:
-        raise GameError("You are already in a room.")
-    room.join(sid, name)
-    rooms[room.code], seats[sid] = room, room.code
+async def sit(sid: str, room: Room, pid: str) -> dict:
+    # One live socket per seat: forget any older one left over from a refresh.
+    for old, seat in list(seats.items()):
+        if seat == (room.code, pid):
+            del seats[old]
+            await sio.leave_room(old, room.code)
+    seats[sid] = (room.code, pid)
     await sio.enter_room(sid, room.code)
+    return {"playerId": pid, "token": room.players[pid].token}
 
 
 def action(handler):
@@ -50,11 +64,12 @@ def action(handler):
 
     async def wrapped(sid, data=None):
         try:
-            room = await handler(sid, data if isinstance(data, dict) else {})
+            room, extra = await handler(sid, data if isinstance(data, dict) else {})
         except GameError as err:
             return {"error": str(err)}
+        room.tick(time.monotonic())
         await publish(room)
-        return {"ok": True}
+        return {"ok": True, **extra}
 
     sio.on(handler.__name__, wrapped)
     return wrapped
@@ -62,58 +77,83 @@ def action(handler):
 
 @action
 async def create(sid, data):
-    room = Room(code=new_code(rooms), host_id=sid)
-    await enter(sid, room, data.get("name"))
+    if sid in seats:
+        raise GameError("You are already in a room.")
+    room = Room(code=new_code(rooms))
+    pid = room.join(data.get("name"))
+    rooms[room.code] = room
     log.info("room created code=%s", room.code)
-    return room
+    return room, await sit(sid, room, pid)
 
 
 @action
 async def join(sid, data):
-    room = rooms.get(str(data.get("code", "")).strip().upper())
-    if room is None:
-        raise GameError("No room with that code.")
-    await enter(sid, room, data.get("name"))
-    return room
+    if sid in seats:
+        raise GameError("You are already in a room.")
+    room = find(data.get("code", ""))
+    return room, await sit(sid, room, room.join(data.get("name")))
+
+
+@action
+async def resume(sid, data):
+    room = find(data.get("code", ""))
+    return room, await sit(sid, room, room.resume(data.get("token")))
 
 
 @action
 async def start(sid, data):
-    room = seated(sid)
-    room.start(sid)
-    return room
+    room, pid = seated(sid)
+    room.start(pid, time.monotonic())
+    return room, {}
 
 
 @action
 async def answer(sid, data):
-    room = seated(sid)
-    room.answer(sid, data.get("choice"), data.get("guess"))
-    return room
+    room, pid = seated(sid)
+    room.answer(pid, data.get("choice"), data.get("guess"), time.monotonic())
+    return room, {}
 
 
 @action
-async def reveal(sid, data):
-    room = seated(sid)
-    if sid != room.host_id or room.state != "question":
-        raise GameError("Only the host can end a running round.")
-    room.reveal()
-    return room
+async def leave(sid, data):
+    room, pid = seated(sid)
+    room.leave(pid)
+    del seats[sid]
+    await sio.leave_room(sid, room.code)
+    return room, {}
 
 
 @sio.event
 async def disconnect(sid, *args):
-    room = rooms.get(seats.pop(sid, ""))
-    if room is None:
-        return
-    room.leave(sid)
-    if room.players:
+    code, pid = seats.pop(sid, ("", ""))
+    room = rooms.get(code)
+    if room and pid in room.players:
+        room.players[pid].left_at = time.monotonic()
         await publish(room)
-    else:
-        del rooms[room.code]
+
+
+async def clock() -> None:
+    while True:
+        await sio.sleep(0.5)
+        now = time.monotonic()
+        for code, room in list(rooms.items()):
+            try:
+                if room.tick(now):
+                    await publish(room)
+                if any(p.left_at is None for p in room.players.values()):
+                    empty_since.pop(code, None)
+                elif now - empty_since.setdefault(code, now) >= EMPTY_ROOM_SECONDS:
+                    del rooms[code], empty_since[code]
+            except Exception:
+                log.exception("tick failed code=%s", code)
+
+
+async def startup() -> None:
+    sio.start_background_task(clock)
 
 
 static = Path(os.getenv("STATIC_DIR", "static"))
 if static.is_dir():
     api.mount("/", StaticFiles(directory=static, html=True), name="web")
 
-app = socketio.ASGIApp(sio, api)
+app = socketio.ASGIApp(sio, api, on_startup=startup)

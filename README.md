@@ -1,5 +1,5 @@
 # Read the Room
-A multiplayer guessing game for the workplace. Phase 1: create a room, join by code or QR, play scored rounds.
+A multiplayer guessing game for the workplace. An 8-question match for 3 to 8 players, with a server timer and reconnect. Join by code or QR.
 
 Live: https://read-the-room-csby.onrender.com (the first load may take about a minute).
 
