@@ -44,6 +44,7 @@ function App() {
   const [table, setRoom] = useState<Room | null>(null);
   const [tour, setTour] = useState<Tour | null>(null);
   const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
   const [name, setName] = useState("");
   const [code, setCode] = useState(invite.toUpperCase());
   const [choice, setChoice] = useState<number | null>(null);
@@ -97,9 +98,11 @@ function App() {
   };
   function send(event: string, data: object = {}) {
     setError("");
+    setBusy(true);
     socket
       .timeout(5000)
       .emit(event, data, (err: Error | null, reply?: Reply) => {
+        setBusy(false);
         if (err) setError("The server did not respond. Try again.");
         else if (reply?.error) setError(reply.error);
         else if (event === "leave") {
@@ -128,7 +131,9 @@ function App() {
   const q = room?.question;
 
   return (
-    <main className="mx-auto flex min-h-dvh max-w-md flex-col gap-4 p-5">
+    <main
+      className={`mx-auto flex min-h-dvh flex-col gap-4 break-words p-5 pb-10 ${tour && myId === "" ? "max-w-3xl" : "max-w-md"}`}
+    >
       <h1 className="text-3xl font-extrabold">Read the Room</h1>
       {!online && (
         <p role="status">Connecting. The first load can take a minute.</p>
@@ -141,7 +146,11 @@ function App() {
 
       {!room && !tour && (
         <>
-          <p>Guess what your colleagues think.</p>
+          <ol className="list-inside list-decimal">
+            <li>Pick your own answer.</li>
+            <li>Guess how much of the room picks the first one.</li>
+            <li>The closer your guess, the more points.</li>
+          </ol>
           <input
             className="field"
             aria-label="Your name"
@@ -160,21 +169,21 @@ function App() {
           />
           <button
             className="btn"
-            disabled={!online || !name.trim() || code.length !== 4}
+            disabled={busy || !online || !name.trim() || code.length !== 4}
             onClick={() => send("join", { name, code })}
           >
             Join room
           </button>
           <button
             className="btn"
-            disabled={!online || !name.trim()}
+            disabled={busy || !online || !name.trim()}
             onClick={() => send("create", { name })}
           >
             Create a new room
           </button>
           <button
             className="underline"
-            disabled={!online}
+            disabled={busy || !online}
             onClick={() => send("host")}
           >
             Host an office tournament
@@ -237,7 +246,7 @@ function App() {
               />
               <button
                 className="btn"
-                disabled={choice === null}
+                disabled={busy || !online || choice === null}
                 onClick={() => send("answer", { choice, guess })}
               >
                 Lock in
@@ -261,6 +270,9 @@ function App() {
               style={{ width: `${room.result.percentA ?? 0}%` }}
             />
           </div>
+          {!room.result.rows.some((row) => row.id === myId) && (
+            <p>You didn’t answer this one.</p>
+          )}
           {room.result.rows.map((row) => (
             <p key={row.id}>
               {room.players.find((p) => p.id === row.id)?.name} guessed{" "}
@@ -272,6 +284,15 @@ function App() {
 
       {room?.state === "finished" && (
         <h2 className="text-3xl font-extrabold">Final scores</h2>
+      )}
+
+      {room?.state === "lobby" && (
+        <p role="status">
+          {room.players.length} of 8 joined. A match needs at least 3.
+        </p>
+      )}
+      {tour?.state === "playing" && room?.state === "finished" && (
+        <p role="status">Table finished. Waiting for the other tables.</p>
       )}
 
       {room && (
@@ -306,8 +327,13 @@ function App() {
                     : "Play again"}
               </button>
             )}
-          <button className="underline" onClick={() => send("leave")}>
-            Leave room
+          <button
+            className="underline"
+            onClick={() =>
+              confirm("Leave? You will lose your seat.") && send("leave")
+            }
+          >
+            {tour ? "Leave tournament" : "Leave room"}
           </button>
         </>
       )}

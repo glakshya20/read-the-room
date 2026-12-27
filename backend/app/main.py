@@ -8,13 +8,15 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
 from app.game import GameError, Room, new_code
+from app.limits import Bucket
 from app.tournament import Tournament
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("room")
 
 # Same origin in production. In development the Vite proxy keeps it same origin too.
-sio = socketio.AsyncServer(async_mode="asgi")
+# Messages here are tiny, so refuse anything large.
+sio = socketio.AsyncServer(async_mode="asgi", max_http_buffer_size=4096)
 api = FastAPI(title="Read the Room")
 
 
@@ -28,6 +30,8 @@ rooms: dict[str, Room] = {}
 seats: dict[str, tuple[str, str]] = {}  # socket id -> (room code, player id)
 empty_since: dict[str, float] = {}
 EMPTY_ROOM_SECONDS = 300
+MAX_GAMES = 500
+buckets: dict[str, Bucket] = {}
 tournaments: dict[str, Tournament] = {}
 watchers: dict[str, tuple[str, str]] = {}  # socket id -> (tournament code, id or "" for host)
 
@@ -41,6 +45,11 @@ async def publish(room: Room | Tournament) -> None:
 
 def taken() -> set:
     return rooms.keys() | tournaments.keys()
+
+
+def check_capacity() -> None:
+    if len(taken()) >= MAX_GAMES:
+        raise GameError("The server is full. Try again later.")
 
 
 async def watch(sid: str, t: Tournament, pid: str) -> dict:
@@ -96,13 +105,23 @@ def action(handler):
     """Register an event. The reply tells the phone whether it worked."""
 
     async def wrapped(sid, data=None):
+        name, began = handler.__name__, time.monotonic()
+        if not buckets.setdefault(sid, Bucket(updated=began)).allow(began):
+            log.warning("event=%s sid=%s result=rate_limited", name, sid)
+            return {"error": "Too many taps. Wait a moment."}
         try:
             room, extra = await handler(sid, data if isinstance(data, dict) else {})
+            if isinstance(room, Room):
+                room.tick(time.monotonic())
+            await publish(room)
         except GameError as err:
+            log.info("event=%s sid=%s result=rejected reason=%r", name, sid, str(err))
             return {"error": str(err)}
-        if isinstance(room, Room):
-            room.tick(time.monotonic())
-        await publish(room)
+        except Exception:
+            log.exception("event=%s sid=%s result=failed", name, sid)
+            return {"error": "Something went wrong. Try again."}
+        ms = (time.monotonic() - began) * 1000
+        log.info("event=%s sid=%s result=ok ms=%.1f", name, sid, ms)
         return {"ok": True, **extra}
 
     sio.on(handler.__name__, wrapped)
@@ -113,6 +132,7 @@ def action(handler):
 async def create(sid, data):
     if sid in seats:
         raise GameError("You are already in a room.")
+    check_capacity()
     room = Room(code=new_code(taken()))
     pid = room.join(data.get("name"))
     rooms[room.code] = room
@@ -124,6 +144,7 @@ async def create(sid, data):
 async def host(sid, data):
     if sid in seats or sid in watchers:
         raise GameError("You are already in a room.")
+    check_capacity()
     t = Tournament(code=new_code(taken()))
     tournaments[t.code] = t
     return t, await watch(sid, t, "")
@@ -194,6 +215,7 @@ async def leave(sid, data):
 
 @sio.event
 async def disconnect(sid, *args):
+    buckets.pop(sid, None)
     tcode, tpid = watchers.pop(sid, ("", ""))
     if tcode in tournaments:
         tournaments[tcode].set_online(tpid, time.monotonic())

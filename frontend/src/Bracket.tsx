@@ -55,6 +55,11 @@ export function Bracket({ tour, myId, onStart, onLeave }: Props) {
           {tour.tables.length === 1 ? "The final" : `Stage ${tour.stage}`}
         </h2>
       )}
+      {tour.state === "playing" && !isHost && (
+        <p role="status">
+          You’re not at a table in this stage. Follow the scores here.
+        </p>
+      )}
       <div className="grid gap-3 sm:grid-cols-2">
         {tour.tables.map((t, i) => (
           <div key={t.code} className="rounded-xl bg-white/10 p-3">
