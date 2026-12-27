@@ -3,8 +3,9 @@ import asyncio
 
 import socketio
 import uvicorn
+from fastapi.testclient import TestClient
 
-from app.main import app
+from app.main import api, app
 
 URL = "http://127.0.0.1:8799"
 
@@ -34,3 +35,9 @@ async def scenario():
 
 def test_full_round_over_sockets():
     asyncio.run(asyncio.wait_for(scenario(), 20))
+
+
+def test_security_headers_and_no_api_docs():
+    client = TestClient(api)
+    assert "Content-Security-Policy" in client.get("/api/health").headers
+    assert client.get("/docs").status_code == 404

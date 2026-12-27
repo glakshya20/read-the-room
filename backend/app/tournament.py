@@ -2,6 +2,7 @@
 import math
 import random
 import secrets
+import time
 from dataclasses import dataclass, field
 
 from app.game import MAX_PLAYERS, MIN_PLAYERS, GameError, Player, Room, new_code
@@ -47,6 +48,13 @@ class Tournament:
         self.entrants[pid] = Player(name)
         return pid
 
+    def add_bot(self) -> None:
+        number = 1
+        while any(p.name == f"Bot {number}" for p in self.entrants.values()):
+            number += 1
+        pid = self.join(f"Bot {number}")
+        self.entrants[pid].bot = True
+
     def resume(self, token: object) -> str:
         if token == self.token:
             return ""
@@ -85,7 +93,7 @@ class Tournament:
             code = new_code(taken | self.tables.keys() | {self.code})
             players = {
                 i: Player(self.entrants[i].name, self.entrants[i].token,
-                          left_at=self.entrants[i].left_at)
+                          left_at=self.entrants[i].left_at, bot=self.entrants[i].bot)
                 for i in members
             }
             table = Room(code=code, players=players, managed=True)
@@ -114,7 +122,15 @@ class Tournament:
             self.state = "finished"
         return True
 
+    def restart(self) -> None:
+        """Same code and same people, ready for another tournament."""
+        if self.state != "finished":
+            raise GameError("The tournament is still running.")
+        self.state, self.stage, self.champion = "lobby", 0, ""
+        self.tables, self.through, self.break_until = {}, set(), None
+
     def view(self) -> dict:
+        now = time.monotonic()
         return {
             "code": self.code,
             "state": self.state,
@@ -126,6 +142,7 @@ class Tournament:
                     "code": t.code,
                     "done": t.state == "finished",
                     "round": t.round,
+                    "secondsLeft": max(0, round(t.deadline - now)),
                     "players": [
                         {"id": i, "name": p.name, "score": p.score, "through": i in self.through}
                         for i, p in sorted(t.players.items(), key=lambda kv: -kv[1].score)

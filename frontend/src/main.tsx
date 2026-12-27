@@ -138,6 +138,14 @@ function App() {
       {!online && (
         <p role="status">Connecting. The first load can take a minute.</p>
       )}
+      {room && room.round > 0 && room.state !== "finished" && (
+        <p className="flex justify-between">
+          <span>
+            Question {room.round} of {room.rounds}
+          </span>
+          <span role="timer">{left}s</span>
+        </p>
+      )}
       {error && (
         <p role="alert" className="rounded-xl bg-white p-3 text-[#a3122a]">
           {error}
@@ -182,7 +190,7 @@ function App() {
             Create a new room
           </button>
           <button
-            className="underline"
+            className="link"
             disabled={busy || !online}
             onClick={() => send("host")}
           >
@@ -197,6 +205,8 @@ function App() {
           myId={myId}
           onStart={() => send("start")}
           onLeave={() => send("leave")}
+          onBots={() => send("bots")}
+          onAgain={() => send("again")}
         />
       )}
 
@@ -295,6 +305,15 @@ function App() {
         <p role="status">Table finished. Waiting for the other tables.</p>
       )}
 
+      {room?.state === "lobby" &&
+        !tour &&
+        isHost &&
+        room.players.length < 3 && (
+          <button className="link" disabled={busy} onClick={() => send("bots")}>
+            Playing solo? Add demo bots
+          </button>
+        )}
+
       {room && (
         <>
           <ul className="divide-y divide-white/20">
@@ -328,7 +347,7 @@ function App() {
               </button>
             )}
           <button
-            className="underline"
+            className="link"
             onClick={() =>
               confirm("Leave? You will lose your seat.") && send("leave")
             }

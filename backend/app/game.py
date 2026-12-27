@@ -5,7 +5,7 @@ import time
 from dataclasses import dataclass, field
 
 MIN_PLAYERS, MAX_PLAYERS = 3, 8
-ROUNDS, QUESTION_SECONDS, REVEAL_SECONDS = 8, 30, 8
+ROUNDS, QUESTION_SECONDS, REVEAL_SECONDS = 5, 30, 8
 GRACE_SECONDS, LOBBY_DROP_SECONDS = 10, 60
 QUESTIONS = [
     ("Meetings", "Morning", "Afternoon"),
@@ -32,6 +32,7 @@ class Player:
     score: int = 0
     left_at: float | None = None  # None while connected
     think: float = 0  # total answer time, used to break ties
+    bot: bool = False  # demo player that answers by itself
 
 
 @dataclass
@@ -59,6 +60,13 @@ class Room:
         self.players[pid] = Player(name)
         self.host_id = self.host_id or pid
         return pid
+
+    def add_bot(self) -> None:
+        number = 1
+        while any(p.name == f"Bot {number}" for p in self.players.values()):
+            number += 1
+        pid = self.join(f"Bot {number}")
+        self.players[pid].bot = True
 
     def resume(self, token: object) -> str:
         for pid, player in self.players.items():
@@ -125,13 +133,18 @@ class Room:
     def tick(self, now: float) -> bool:
         """Advance anything that depends on time. True if the room changed."""
         before = (self.state, self.round, self.host_id, len(self.players))
+        answered = len(self.answers)
+        if self.state == "question" and self.deadline - now <= QUESTION_SECONDS - 3:
+            for pid, p in self.players.items():
+                if p.bot and pid not in self.answers:
+                    self.answer(pid, random.randint(0, 1), random.randint(20, 80), now)
         if self.state == "lobby":
             for pid, p in list(self.players.items()):
                 if p.left_at is not None and now - p.left_at >= LOBBY_DROP_SECONDS:
                     self.leave(pid)
         host = self.players.get(self.host_id)
         if host is None or (host.left_at is not None and now - host.left_at >= GRACE_SECONDS):
-            online = [pid for pid, p in self.players.items() if p.left_at is None]
+            online = [i for i, p in self.players.items() if p.left_at is None and not p.bot]
             self.host_id = online[0] if online else self.host_id
         if self.state == "question" and (now >= self.deadline or self._everyone_answered(now)):
             self._reveal(now)
@@ -140,13 +153,14 @@ class Room:
                 self.state = "finished"
             else:
                 self._ask(now)
-        return before != (self.state, self.round, self.host_id, len(self.players))
+        after = (self.state, self.round, self.host_id, len(self.players))
+        return before != after or answered != len(self.answers)
 
     def leave(self, pid: str) -> None:
         self.players.pop(pid, None)
         self.answers.pop(pid, None)
         if pid == self.host_id:
-            self.host_id = next(iter(self.players), "")
+            self.host_id = next((i for i, p in self.players.items() if not p.bot), "")
 
     def view(self, now: float | None = None) -> dict:
         """What phones may see. Choices and tokens are never included."""

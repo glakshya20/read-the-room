@@ -2,6 +2,7 @@ import random
 
 import pytest
 
+from app.game import GameError
 from app.tournament import Tournament, split
 
 
@@ -27,3 +28,17 @@ def test_forty_players_produce_one_winner():
             table.tick(now)
         t.tick(now, set())
     assert t.stage == 3 and len(t.through) == 1 and t.champion
+
+
+def test_restart_keeps_entrants_and_needs_a_finished_tournament():
+    t = Tournament(code="TOUR")
+    for i in range(3):
+        t.join(f"P{i}")
+    t.start(0, set())
+    with pytest.raises(GameError):
+        t.restart()
+    t.state = "finished"
+    t.restart()
+    assert t.state == "lobby" and len(t.entrants) == 3 and not t.tables
+    t.start(0, set())
+    assert t.stage == 1

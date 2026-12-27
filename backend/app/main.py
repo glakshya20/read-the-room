@@ -17,7 +17,25 @@ log = logging.getLogger("room")
 # Same origin in production. In development the Vite proxy keeps it same origin too.
 # Messages here are tiny, so refuse anything large.
 sio = socketio.AsyncServer(async_mode="asgi", max_http_buffer_size=4096)
-api = FastAPI(title="Read the Room")
+api = FastAPI(title="Read the Room", docs_url=None, redoc_url=None, openapi_url=None)
+
+SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "font-src https://fonts.gstatic.com; object-src 'none'; base-uri 'none'; "
+        "frame-ancestors 'none'"
+    ),
+    "Strict-Transport-Security": "max-age=31536000",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
+
+
+@api.middleware("http")
+async def security_headers(request, call_next):
+    response = await call_next(request)
+    response.headers.update(SECURITY_HEADERS)
+    return response
 
 
 @api.get("/api/health")
@@ -190,6 +208,42 @@ async def start(sid, data):
 
 
 @action
+async def bots(sid, data):
+    """Fill a lobby with demo players, so one person can try the whole game."""
+    if sid in watchers:
+        code, pid = watchers[sid]
+        t = tournaments[code]
+        if pid or t.state != "lobby":
+            raise GameError("Only the host can add bots before the start.")
+        for _ in range(max(0, 9 - len(t.entrants))):
+            t.add_bot()
+        return t, {}
+    room, pid = seated(sid)
+    if pid != room.host_id or room.state != "lobby" or room.managed:
+        raise GameError("Only the host can add bots in the lobby.")
+    for _ in range(max(0, 3 - len(room.players))):
+        room.add_bot()
+    return room, {}
+
+
+@action
+async def again(sid, data):
+    code, pid = watchers.get(sid, ("", ""))
+    t = tournaments.get(code)
+    if t is None or pid:
+        raise GameError("Only the host can restart the tournament.")
+    old = set(t.tables)
+    t.restart()
+    for player_sid, (room_code, _) in list(seats.items()):
+        if room_code in old:
+            del seats[player_sid]
+            await sio.leave_room(player_sid, room_code)
+    for room_code in old:
+        rooms.pop(room_code, None)
+    return t, {}
+
+
+@action
 async def answer(sid, data):
     room, pid = seated(sid)
     room.answer(pid, data.get("choice"), data.get("guess"), time.monotonic())
@@ -240,7 +294,7 @@ async def clock() -> None:
                                 await publish(t)
                 if room.managed:
                     continue  # removed with its tournament
-                if any(p.left_at is None for p in room.players.values()):
+                if any(p.left_at is None and not p.bot for p in room.players.values()):
                     empty_since.pop(code, None)
                 elif now - empty_since.setdefault(code, now) >= EMPTY_ROOM_SECONDS:
                     del rooms[code], empty_since[code]
